@@ -1,6 +1,6 @@
 //! AT Protocol OAuth scopes
 //!
-//! Derived from <https://tangled.org/smokesignal.events/atproto-identity-rs/raw/main/crates/atproto-oauth/src/scopes.rs>
+//! Derived from <https://tangled.org/ngerakines.me/atproto-crates/raw/main/crates/atproto-oauth/src/scopes.rs>
 //!
 //! This module provides comprehensive support for AT Protocol OAuth scopes,
 //! including parsing, serialization, normalization, and permission checking.
@@ -27,6 +27,7 @@ use jacquard_common::types::did::Did;
 use jacquard_common::types::nsid::Nsid;
 use jacquard_common::types::string::AtStrError;
 use jacquard_common::{CowStr, IntoStatic};
+use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use serde::de::Visitor;
 use serde::{Deserialize, Serialize};
 use smol_str::{SmolStr, ToSmolStr};
@@ -48,6 +49,8 @@ pub enum Scope<'s> {
     Atproto,
     /// Transition scope for migration operations
     Transition(TransitionScope),
+    /// Include scope for referencing permission sets by NSID
+    Include(IncludeScope<'s>),
     /// OpenID Connect scope - required for OpenID Connect authentication
     OpenId,
     /// Profile scope - access to user profile information
@@ -103,6 +106,7 @@ impl IntoStatic for Scope<'_> {
             Scope::Rpc(scope) => Scope::Rpc(scope.into_static()),
             Scope::Atproto => Scope::Atproto,
             Scope::Transition(scope) => Scope::Transition(scope),
+            Scope::Include(scope) => Scope::Include(scope.into_static()),
             Scope::OpenId => Scope::OpenId,
             Scope::Profile => Scope::Profile,
             Scope::Email => Scope::Email,
@@ -155,6 +159,26 @@ pub enum TransitionScope {
     Generic,
     /// Email transition operations
     Email,
+}
+
+/// Include scope for referencing permission sets by NSID
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct IncludeScope<'s> {
+    /// The permission set NSID (e.g., `app.example.authFull`)
+    pub nsid: Nsid<'s>,
+    /// Optional audience DID (or DID URL) for inherited RPC permissions
+    pub aud: Option<CowStr<'s>>,
+}
+
+impl IntoStatic for IncludeScope<'_> {
+    type Output = IncludeScope<'static>;
+
+    fn into_static(self) -> Self::Output {
+        IncludeScope {
+            nsid: self.nsid.into_static(),
+            aud: self.aud.map(|s| s.into_static()),
+        }
+    }
 }
 
 /// Blob scope with mime type constraints
@@ -454,6 +478,7 @@ impl<'s> Scope<'s> {
             "rpc",
             "atproto",
             "transition",
+            "include",
             "openid",
             "profile",
             "email",
@@ -493,6 +518,7 @@ impl<'s> Scope<'s> {
             "rpc" => Self::parse_rpc(suffix),
             "atproto" => Self::parse_atproto(suffix),
             "transition" => Self::parse_transition(suffix),
+            "include" => Self::parse_include(suffix),
             "openid" => Self::parse_openid(suffix),
             "profile" => Self::parse_profile(suffix),
             "email" => Self::parse_email(suffix),
@@ -717,6 +743,40 @@ impl<'s> Scope<'s> {
         Ok(Scope::Transition(scope))
     }
 
+    fn parse_include(suffix: Option<&'s str>) -> Result<Self, ParseError> {
+        let (nsid_str, params) = match suffix {
+            Some(s) => {
+                if let Some((nsid_str, params)) = s.split_once('?') {
+                    match params {
+                        "" => (nsid_str, None),
+                        _ => (nsid_str, Some(params)),
+                    }
+                } else {
+                    (s, None)
+                }
+            }
+            None => return Err(ParseError::MissingResource),
+        };
+
+        if nsid_str.is_empty() {
+            return Err(ParseError::MissingResource);
+        }
+
+        let nsid = Nsid::new(nsid_str)?;
+
+        let aud = if let Some(params) = params {
+            let parsed_params = parse_query_string(params);
+            parsed_params
+                .get("aud")
+                .and_then(|v| v.first())
+                .map(|s| CowStr::Owned(percent_decode_str(s).decode_utf8_lossy().to_smolstr()))
+        } else {
+            None
+        };
+
+        Ok(Scope::Include(IncludeScope { nsid, aud }))
+    }
+
     fn parse_openid(suffix: Option<&str>) -> Result<Self, ParseError> {
         if suffix.is_some() {
             return Err(ParseError::InvalidResource(
@@ -857,6 +917,14 @@ impl<'s> Scope<'s> {
                 TransitionScope::Generic => "transition:generic".to_string(),
                 TransitionScope::Email => "transition:email".to_string(),
             },
+            Scope::Include(scope) => {
+                if let Some(ref aud) = scope.aud {
+                    let encoded_aud = utf8_percent_encode(aud, SCOPE_AUD_ENCODE).to_string();
+                    format!("include:{}?aud={}", scope.nsid, encoded_aud)
+                } else {
+                    format!("include:{}", scope.nsid)
+                }
+            }
             Scope::OpenId => "openid".to_string(),
             Scope::Profile => "profile".to_string(),
             Scope::Email => "email".to_string(),
@@ -876,6 +944,11 @@ impl<'s> Scope<'s> {
             // Other scopes don't grant transition scopes
             (_, Scope::Transition(_)) => false,
             (Scope::Transition(_), _) => false,
+            // Include scopes only grant themselves (exact match including aud)
+            (Scope::Include(a), Scope::Include(b)) => a == b,
+            // Other scopes don't grant include scopes
+            (_, Scope::Include(_)) => false,
+            (Scope::Include(_), _) => false,
             // OpenID Connect scopes only grant themselves
             (Scope::OpenId, Scope::OpenId) => true,
             (Scope::OpenId, _) => false,
@@ -1021,6 +1094,18 @@ fn parse_query_string(query: &str) -> BTreeMap<SmolStr, Vec<CowStr<'static>>> {
 
     params
 }
+
+/// Characters to percent-encode in scope audience values.
+///
+/// Encodes every byte that is not an unreserved URI character (`A-Za-z0-9-_.~`) and not `:`
+const SCOPE_AUD_ENCODE: &percent_encoding::AsciiSet = &NON_ALPHANUMERIC
+    // Unreserved characters from RFC 3986
+    .remove(b'-')
+    .remove(b'_')
+    .remove(b'.')
+    .remove(b'~')
+    // `:` is kept unencoded for readability of DIDs and DID URLs such as `did:plc:...`
+    .remove(b':');
 
 /// Error type for scope parsing
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, miette::Diagnostic)]
@@ -2008,5 +2093,101 @@ mod tests {
         assert!(!result.contains(&Scope::parse("account:email").unwrap()));
         assert!(result.contains(&Scope::parse("account:email?action=manage").unwrap()));
         assert!(result.contains(&Scope::parse("account:repo").unwrap()));
+    }
+
+    #[test]
+    fn test_include_scope_parsing() {
+        // Basic include scope without audience.
+        let scope = Scope::parse("include:app.example.authFull").unwrap();
+        assert_eq!(
+            scope,
+            Scope::Include(IncludeScope {
+                nsid: Nsid::new_static("app.example.authFull").unwrap(),
+                aud: None,
+            })
+        );
+
+        // Include scope with a plain DID audience.
+        let scope =
+            Scope::parse("include:app.example.authFull?aud=did:web:api.example.com").unwrap();
+        assert_eq!(
+            scope,
+            Scope::Include(IncludeScope {
+                nsid: Nsid::new_static("app.example.authFull").unwrap(),
+                aud: Some(CowStr::new_static("did:web:api.example.com")),
+            })
+        );
+
+        // Include scope with a URL-encoded audience containing a fragment.
+        let scope =
+            Scope::parse("include:app.example.authFull?aud=did:web:api.example.com%23svc_chat")
+                .unwrap();
+        assert_eq!(
+            scope,
+            Scope::Include(IncludeScope {
+                nsid: Nsid::new_static("app.example.authFull").unwrap(),
+                aud: Some(CowStr::Owned(
+                    "did:web:api.example.com#svc_chat".to_smolstr()
+                )),
+            })
+        );
+
+        // Missing NSID — no colon at all.
+        assert!(matches!(
+            Scope::parse("include"),
+            Err(ParseError::MissingResource)
+        ));
+
+        // Empty NSID with query params.
+        assert!(matches!(
+            Scope::parse("include:?aud=did:example:123"),
+            Err(ParseError::MissingResource)
+        ));
+    }
+
+    #[test]
+    fn test_include_scope_normalization() {
+        // No audience — simple form.
+        let scope = Scope::parse("include:com.example.authBasic").unwrap();
+        assert_eq!(
+            scope.to_string_normalized(),
+            "include:com.example.authBasic"
+        );
+
+        // Audience with no special characters.
+        let scope = Scope::parse("include:com.example.authBasic?aud=did:plc:xyz123").unwrap();
+        assert_eq!(
+            scope.to_string_normalized(),
+            "include:com.example.authBasic?aud=did:plc:xyz123"
+        );
+
+        // Audience with a fragment — `#` must be percent-encoded.
+        let scope =
+            Scope::parse("include:app.example.authFull?aud=did:web:api.example.com%23svc_chat")
+                .unwrap();
+        assert_eq!(
+            scope.to_string_normalized(),
+            "include:app.example.authFull?aud=did:web:api.example.com%23svc_chat"
+        );
+    }
+
+    #[test]
+    fn test_include_scope_grants() {
+        let include1 = Scope::parse("include:app.example.authFull").unwrap();
+        let include2 = Scope::parse("include:app.example.authBasic").unwrap();
+        let include1_with_aud =
+            Scope::parse("include:app.example.authFull?aud=did:plc:xyz").unwrap();
+        let account = Scope::parse("account:email").unwrap();
+
+        // Include scopes only grant themselves — exact match required.
+        assert!(include1.grants(&include1));
+        assert!(!include1.grants(&include2));
+        // Same NSID but different aud is not a match.
+        assert!(!include1.grants(&include1_with_aud));
+        assert!(include1_with_aud.grants(&include1_with_aud));
+
+        // Include scopes don't grant other scope types, and vice versa.
+        assert!(!include1.grants(&account));
+        assert!(!account.grants(&include1));
     }
 }
